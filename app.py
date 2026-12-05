@@ -1,270 +1,408 @@
+import csv
 import io
+import math
 import numpy as np
-import matplotlib.pyplot as plt
-from PIL import Image
+import pandas as pd
+from PIL import Image, ImageDraw
 import streamlit as st
+from streamlit_image_coordinates import streamlit_image_coordinates
 
-COLORS = [
-    "#E63946",  # red
-    "#1D3557",  # navy
-    "#2A9D8F",  # teal
-    "#E9C46A",  # gold
-    "#9B5DE5",  # purple
-    "#F77F00",  # orange
+st.set_page_config(page_title="NE 111 Plot Digitizer", layout="wide")
+st.title("NE 111 Plot Digitizer")
+
+# Distinct color palette for datasets
+DATASET_COLORS = [
+    "#e6194B",  # Red
+    "#3cb44b",  # Green
+    "#4363d8",  # Blue
+    "#f58231",  # Orange
+    "#911eb4",  # Purple
+    "#42d4f4",  # Cyan
+    "#f032e6",  # Magenta
+    "#bfef45",  # Lime
+    "#fabed4",  # Pink
+    "#469990",  # Teal
 ]
 
-
-def load_image_rgb(path_or_bytes) -> np.ndarray:
-    """Load a color or grayscale image (path or bytes) as an HxWx3 RGB array."""
-    if isinstance(path_or_bytes, (bytes, bytearray)):
-        img = Image.open(io.BytesIO(path_or_bytes))
-    else:
-        img = Image.open(path_or_bytes)
-    return np.asarray(img.convert("RGB"))
-
-
-def line_intersection(p1, p2, p3, p4) -> np.ndarray:
-    """Intersection of line (p1 -> p2) and line (p3 -> p4) in 2D pixel space."""
-    p1, p2, p3, p4 = map(lambda v: np.asarray(v, dtype=float), (p1, p2, p3, p4))
-    d1 = p2 - p1
-    d2 = p4 - p3
-    A = np.column_stack([d1, -d2])
-    if abs(np.linalg.det(A)) < 1e-9:
-        raise ValueError("X-axis and Y-axis lines appear nearly parallel; re-select calibration points.")
-    s, _ = np.linalg.solve(A, p3 - p1)
-    return p1 + s * d1
+# --- Initialize Session State ---
+if "cal_pixels" not in st.session_state:
+    # List of 3 tuples: [(x0_px, y0_px), (x1_px, y1_px), (y1_px_x, y1_px_y)]
+    st.session_state.cal_pixels = []
+if "datasets" not in st.session_state:
+    # Dict mapping dataset_name -> {"color": hex_str, "points": [{"x": float, "y": float}, ...]}
+    st.session_state.datasets = {
+        "Dataset 1": {"color": DATASET_COLORS[0], "points": []}
+    }
+if "active_dataset" not in st.session_state:
+    st.session_state.active_dataset = "Dataset 1"
+if "last_click" not in st.session_state:
+    st.session_state.last_click = None
+if "file_signature" not in st.session_state:
+    st.session_state.file_signature = None
 
 
-def value_from_fraction(t: float, v1: float, v2: float, scale: str = "linear") -> float:
-    """Map parameter t (t=0 at ref1, t=1 at ref2) to data value under linear or log10 scale."""
-    scale = scale.lower()
-    if scale == "linear":
-        return float(v1 + t * (v2 - v1))
-    elif scale in ("log", "log10"):
-        if v1 <= 0 or v2 <= 0:
-            raise ValueError("Logarithmic axis values must be positive (greater than 0).")
-        log_v1, log_v2 = np.log10(v1), np.log10(v2)
-        return float(10.0 ** (log_v1 + t * (log_v2 - log_v1)))
-    else:
-        raise ValueError(f"Unsupported scale '{scale}'. Use 'linear' or 'log'.")
-
-
-class PlotCalibrator:
+# --- Coordinate Transformation Math (Handles Rotation + Linear/Log Scales) ---
+def compute_calibration_matrices(cal_pixels, x0, x1, y0, y1, x_scale, y_scale):
     """
-    Calibrates a (possibly rotated) plot from 4 reference points:
-    - x1_px, x2_px: two points along the X-axis with known values x1_val, x2_val
-    - y1_px, y2_px: two points along the Y-axis with known values y1_val, y2_val
+    Uses 3 clicked pixel points:
+      p0 = Origin (x0, y0)
+      px = Point on X-axis (x1, y0)
+      py = Point on Y-axis (x0, y1)
+    Solves p - p0 = alpha * (px - p0) + beta * (py - p0) to handle arbitrary scan rotation/skew.
     """
+    if len(cal_pixels) < 3:
+        return None
+    p0 = np.array(cal_pixels[0], dtype=float)
+    px = np.array(cal_pixels[1], dtype=float)
+    py = np.array(cal_pixels[2], dtype=float)
 
-    def __init__(
-        self,
-        x1_px, x2_px, x1_val: float, x2_val: float,
-        y1_px, y2_px, y1_val: float, y2_val: float,
-        x_scale: str = "linear",
-        y_scale: str = "linear",
-    ):
-        self.x1_px = np.asarray(x1_px, dtype=float)
-        self.x2_px = np.asarray(x2_px, dtype=float)
-        self.y1_px = np.asarray(y1_px, dtype=float)
-        self.y2_px = np.asarray(y2_px, dtype=float)
+    u = px - p0
+    v = py - p0
+    basis = np.column_stack((u, v))
+    if abs(np.linalg.det(basis)) < 1e-8:
+        return None
 
-        self.x1_val = float(x1_val)
-        self.x2_val = float(x2_val)
-        self.y1_val = float(y1_val)
-        self.y2_val = float(y2_val)
+    try:
+        if x_scale == "Logarithmic":
+            if x0 <= 0 or x1 <= 0:
+                return None
+            tx0, tx1 = math.log10(x0), math.log10(x1)
+        else:
+            tx0, tx1 = float(x0), float(x1)
 
-        self.x_scale = x_scale
-        self.y_scale = y_scale
+        if y_scale == "Logarithmic":
+            if y0 <= 0 or y1 <= 0:
+                return None
+            ty0, ty1 = math.log10(y0), math.log10(y1)
+        else:
+            ty0, ty1 = float(y0), float(y1)
+    except ValueError:
+        return None
 
-        self.origin_px = line_intersection(self.x1_px, self.x2_px, self.y1_px, self.y2_px)
-        self.ux = self.x2_px - self.x1_px
-        self.uy = self.y2_px - self.y1_px
-        self._M = np.column_stack([self.ux, self.uy])
-        if abs(np.linalg.det(self._M)) < 1e-9:
-            raise ValueError("Calibration axis vectors are collinear.")
-
-        self.sx_ref1 = self._alpha_for_point(self.x1_px)
-        self.sx_ref2 = self._alpha_for_point(self.x2_px)
-        self.sy_ref1 = self._beta_for_point(self.y1_px)
-        self.sy_ref2 = self._beta_for_point(self.y2_px)
-
-    def _solve_ab(self, pt_px) -> tuple[float, float]:
-        pt = np.asarray(pt_px, dtype=float)
-        alpha, beta = np.linalg.solve(self._M, pt - self.origin_px)
-        return float(alpha), float(beta)
-
-    def _alpha_for_point(self, pt_px) -> float:
-        return self._solve_ab(pt_px)[0]
-
-    def _beta_for_point(self, pt_px) -> float:
-        return self._solve_ab(pt_px)[1]
-
-    def px_to_data(self, px: float, py: float) -> tuple[float, float]:
-        alpha, beta = self._solve_ab((px, py))
-
-        denom_x = self.sx_ref2 - self.sx_ref1
-        denom_y = self.sy_ref2 - self.sy_ref1
-        if abs(denom_x) < 1e-12 or abs(denom_y) < 1e-12:
-            raise ValueError("Reference points on an axis coincide.")
-
-        tx = (alpha - self.sx_ref1) / denom_x
-        ty = (beta - self.sy_ref1) / denom_y
-        return (
-            value_from_fraction(tx, self.x1_val, self.x2_val, self.x_scale),
-            value_from_fraction(ty, self.y1_val, self.y2_val, self.y_scale),
-        )
+    return {
+        "p0": p0,
+        "basis": basis,
+        "tx0": tx0,
+        "tx1": tx1,
+        "ty0": ty0,
+        "ty1": ty1,
+        "x_scale": x_scale,
+        "y_scale": y_scale,
+    }
 
 
-class NotebookPlotDigitizer:
-    def __init__(self, image_rgb: np.ndarray, x_label: str = "x", y_label: str = "y"):
-        self.image = image_rgb
-        self.x_label = x_label
-        self.y_label = y_label
+def pixel_to_data(px_xy, cal_model):
+    p = np.array(px_xy, dtype=float)
+    alpha, beta = np.linalg.solve(cal_model["basis"], p - cal_model["p0"])
+    tx = cal_model["tx0"] + alpha * (cal_model["tx1"] - cal_model["tx0"])
+    ty = cal_model["ty0"] + beta * (cal_model["ty1"] - cal_model["ty0"])
+    x_val = 10 ** tx if cal_model["x_scale"] == "Logarithmic" else tx
+    y_val = 10 ** ty if cal_model["y_scale"] == "Logarithmic" else ty
+    return float(x_val), float(y_val)
 
-        self.mode = "calibrate"  # "calibrate" -> 4 clicks, then "digitize"
-        self.cal_clicks: list[tuple[float, float]] = []
-        self.calibrator: PlotCalibrator | None = None
 
-        self.datasets: dict[str, dict] = {}
-        self.active_dataset: str | None = None
+def data_to_pixel(x_val, y_val, cal_model):
+    try:
+        if cal_model["x_scale"] == "Logarithmic":
+            if x_val <= 0:
+                return None
+            tx = math.log10(x_val)
+        else:
+            tx = float(x_val)
 
-    def add_dataset(self, name: str):
-        if name not in self.datasets:
-            color = COLORS[len(self.datasets) % len(COLORS)]
-            self.datasets[name] = {"color": color, "pixels": []}
-        self.active_dataset = name
+        if cal_model["y_scale"] == "Logarithmic":
+            if y_val <= 0:
+                return None
+            ty = math.log10(y_val)
+        else:
+            ty = float(y_val)
+    except (ValueError, TypeError):
+        return None
 
-    def set_active_dataset(self, name: str):
-        if name not in self.datasets:
-            raise KeyError(f"Dataset '{name}' does not exist.")
-        self.active_dataset = name
+    dx = cal_model["tx1"] - cal_model["tx0"]
+    dy = cal_model["ty1"] - cal_model["ty0"]
+    if abs(dx) < 1e-12 or abs(dy) < 1e-12:
+        return None
 
-    def delete_dataset(self, name: str):
-        if name in self.datasets:
-            del self.datasets[name]
-            if self.active_dataset == name:
-                self.active_dataset = next(iter(self.datasets), None)
+    alpha = (tx - cal_model["tx0"]) / dx
+    beta = (ty - cal_model["ty0"]) / dy
+    p = cal_model["p0"] + cal_model["basis"] @ np.array([alpha, beta])
+    return float(p[0]), float(p[1])
 
-    def undo_last_point(self):
-        if self.mode == "calibrate" and self.cal_clicks:
-            self.cal_clicks.pop()
-            self.calibrator = None
-        elif self.active_dataset and self.datasets[self.active_dataset]["pixels"]:
-            self.datasets[self.active_dataset]["pixels"].pop()
 
-    def set_calibration_values(
-        self,
-        x1_val: float, x2_val: float,
-        y1_val: float, y2_val: float,
-        x_scale: str = "linear",
-        y_scale: str = "linear",
-    ):
-        if len(self.cal_clicks) != 4:
-            raise ValueError(f"Need 4 calibration clicks (X1, X2, Y1, Y2); currently have {len(self.cal_clicks)}.")
-        x1_px, x2_px, y1_px, y2_px = self.cal_clicks
-        self.calibrator = PlotCalibrator(
-            x1_px, x2_px, x1_val, x2_val,
-            y1_px, y2_px, y1_val, y2_val,
-            x_scale=x_scale, y_scale=y_scale,
-        )
-        self.mode = "digitize"
-        if self.active_dataset is None:
-            self.add_dataset("Dataset 1")
+def generate_custom_csv(datasets, x_label, y_label):
+    """
+    Formats CSV strictly per NE 111 spec:
+      Row 1: Dataset 1 |           | Dataset 2 |           | ...
+      Row 2: x-label   | y-label   | x-label   | y-label   | ...
+      Row 3+: x0       | y0        | x0        | y0        | ...
+    """
+    output = io.StringIO()
+    writer = csv.writer(output)
+    ds_names = list(datasets.keys())
 
-    def record_click(self, px: float, py: float):
-        if self.mode == "calibrate":
-            if len(self.cal_clicks) < 4:
-                self.cal_clicks.append((float(px), float(py)))
-        elif self.mode == "digitize":
-            if self.active_dataset is None:
-                self.add_dataset("Dataset 1")
-            self.datasets[self.active_dataset]["pixels"].append((float(px), float(py)))
+    if not ds_names:
+        return ""
 
-    def get_calibrated_points(self, name: str) -> list[tuple[float, float]]:
-        if self.calibrator is None:
-            raise RuntimeError("Calibrator not initialized yet.")
-        return [self.calibrator.px_to_data(px, py) for (px, py) in self.datasets[name]["pixels"]]
+    row1 = []
+    row2 = []
+    for name in ds_names:
+        row1.extend([name, ""])
+        row2.extend([x_label, y_label])
 
-    def to_rubric_csv_string(self) -> str:
-        """
-        Formats data per spec:
-          Row 1: Dataset names (repeating dataset name across its x, y columns)
-          Row 2: Axis labels (x-label, y-label repeated per dataset)
-          Row 3+: x and y numeric values, padded with empty strings for uneven lengths
-        """
-        if not self.datasets:
-            return ""
+    writer.writerow(row1)
+    writer.writerow(row2)
 
-        ds_names = list(self.datasets.keys())
-        ds_rows = {name: self.get_calibrated_points(name) for name in ds_names}
-        max_len = max((len(pts) for pts in ds_rows.values()), default=0)
-
-        row1 = []
-        row2 = []
+    max_len = max((len(datasets[name]["points"]) for name in ds_names), default=0)
+    for i in range(max_len):
+        row = []
         for name in ds_names:
-            row1.extend([name, name])
-            row2.extend([self.x_label, self.y_label])
+            pts = datasets[name]["points"]
+            if i < len(pts):
+                row.extend([pts[i]["x"], pts[i]["y"]])
+            else:
+                row.extend(["", ""])
+        writer.writerow(row)
 
-        lines = [
-            ",".join(row1),
-            ",".join(row2),
-        ]
+    return output.getvalue()
 
-        for r in range(max_len):
-            vals = []
-            for name in ds_names:
-                pts = ds_rows[name]
-                if r < len(pts):
-                    x_val, y_val = pts[r]
-                    vals.extend([f"{x_val:.6g}", f"{y_val:.6g}"])
+
+# --- Sidebar Controls ---
+with st.sidebar:
+    st.header("1. Upload Graph Image")
+    uploaded_file = st.file_uploader(
+        "Upload PNG, JPG, GIF, or TIFF",
+        type=["png", "jpg", "jpeg", "gif", "tiff", "tif"],
+    )
+
+    st.header("2. Axis Labels & Scales")
+    x_label = st.text_input("X-Axis Label", value="x-label")
+    y_label = st.text_input("Y-Axis Label", value="y-label")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        x_scale = st.selectbox("X Scale", ["Linear", "Logarithmic"])
+    with c2:
+        y_scale = st.selectbox("Y Scale", ["Linear", "Logarithmic"])
+
+    st.subheader("Calibration Reference Values")
+    st.caption(
+        "Click 3 points on the graph: (1) Origin (X0, Y0), (2) Known point on X-axis (X1, Y0), (3) Known point on Y-axis (X0, Y1)."
+    )
+    c3, c4 = st.columns(2)
+    with c3:
+        x0_val = st.number_input("Origin X (X0)", value=1.0 if x_scale == "Logarithmic" else 0.0, format="%g")
+        x1_val = st.number_input("X-Ref Value (X1)", value=10.0, format="%g")
+    with c4:
+        y0_val = st.number_input("Origin Y (Y0)", value=1.0 if y_scale == "Logarithmic" else 0.0, format="%g")
+        y1_val = st.number_input("Y-Ref Value (Y1)", value=10.0, format="%g")
+
+    if st.button("Reset Calibration Points", use_container_width=True):
+        st.session_state.cal_pixels = []
+        st.session_state.last_click = None
+        st.rerun()
+
+    st.header("3. Datasets")
+    # Add a new dataset
+    new_ds_col1, new_ds_col2 = st.columns([3, 1])
+    with new_ds_col1:
+        new_ds_name = st.text_input(
+            "New Dataset Name",
+            value=f"Dataset {len(st.session_state.datasets) + 1}",
+            label_visibility="collapsed",
+        )
+    with new_ds_col2:
+        if st.button("Add", use_container_width=True):
+            clean_name = new_ds_name.strip()
+            if clean_name and clean_name not in st.session_state.datasets:
+                color = DATASET_COLORS[len(st.session_state.datasets) % len(DATASET_COLORS)]
+                st.session_state.datasets[clean_name] = {"color": color, "points": []}
+                st.session_state.active_dataset = clean_name
+                st.rerun()
+
+    ds_list = list(st.session_state.datasets.keys())
+    if ds_list:
+        if st.session_state.active_dataset not in ds_list:
+            st.session_state.active_dataset = ds_list[0]
+        active_ds = st.selectbox(
+            "Active Dataset",
+            ds_list,
+            index=ds_list.index(st.session_state.active_dataset),
+        )
+        st.session_state.active_dataset = active_ds
+
+        # Rename active dataset
+        renamed_ds = st.text_input("Rename Selected Dataset", value=active_ds)
+        if renamed_ds.strip() and renamed_ds.strip() != active_ds:
+            new_key = renamed_ds.strip()
+            if new_key not in st.session_state.datasets:
+                updated = {}
+                for k, v in st.session_state.datasets.items():
+                    updated[new_key if k == active_ds else k] = v
+                st.session_state.datasets = updated
+                st.session_state.active_dataset = new_key
+                st.rerun()
+
+        b1, b2 = st.columns(2)
+        with b1:
+            if st.button("Undo Last Point", use_container_width=True):
+                if st.session_state.datasets[st.session_state.active_dataset]["points"]:
+                    st.session_state.datasets[st.session_state.active_dataset]["points"].pop()
+                    st.rerun()
+        with b2:
+            if st.button("Delete Dataset", use_container_width=True):
+                if len(st.session_state.datasets) > 1:
+                    del st.session_state.datasets[st.session_state.active_dataset]
+                    st.session_state.active_dataset = list(st.session_state.datasets.keys())[0]
                 else:
-                    vals.extend(["", ""])
-            lines.append(",".join(vals))
+                    st.session_state.datasets[st.session_state.active_dataset]["points"] = []
+                st.rerun()
 
-        return "\n".join(lines) + "\n"
+    st.header("4. Zoom")
+    zoom = st.slider("Image Zoom (%)", min_value=50, max_value=250, value=100, step=10)
 
-    def show(self, figsize=(8, 6)):
-        fig, ax = plt.subplots(figsize=figsize)
-        cal_labels = ["X1", "X2", "Y1", "Y2"]
 
-        def redraw():
-            ax.clear()
-            ax.imshow(self.image)
-            ax.set_title(f"Mode: {self.mode} | Active: {self.active_dataset}")
+# --- Main Workspace ---
+if uploaded_file is None:
+    st.info("Upload a graph image (PNG, JPG, GIF, or TIFF) in the sidebar to begin.")
+    st.stop()
 
-            for i, (px, py) in enumerate(self.cal_clicks):
-                ax.plot(px, py, "o", markersize=8, markerfacecolor="cyan", markeredgecolor="black")
-                ax.text(
-                    px + 6, py - 6, cal_labels[i],
-                    color="black", fontsize=9,
-                    bbox=dict(boxstyle="round,pad=0.2", facecolor="cyan", alpha=0.85),
-                )
+# Reset state if a brand-new image file is uploaded
+sig = (uploaded_file.name, uploaded_file.size)
+if st.session_state.file_signature != sig:
+    st.session_state.file_signature = sig
+    st.session_state.cal_pixels = []
+    st.session_state.last_click = None
 
-            for ds_name, info in self.datasets.items():
-                pts = info["pixels"]
-                if pts:
-                    xs = [p[0] for p in pts]
-                    ys = [p[1] for p in pts]
-                    ax.plot(
-                        xs, ys, marker="o", linestyle="-", linewidth=1.2,
-                        color=info["color"], label=ds_name,
+# Load image and convert to RGB (supports greyscale, RGBA, palette GIFs, and TIFFs)
+raw_img = Image.open(uploaded_file).convert("RGB")
+orig_w, orig_h = raw_img.size
+scale_factor = zoom / 100.0
+disp_w = max(1, int(round(orig_w * scale_factor)))
+disp_h = max(1, int(round(orig_h * scale_factor)))
+
+# Build calibration model if 3 points are set
+cal_model = compute_calibration_matrices(
+    st.session_state.cal_pixels, x0_val, x1_val, y0_val, y1_val, x_scale, y_scale
+)
+
+# Choose interaction mode automatically or manually
+cal_done = len(st.session_state.cal_pixels) == 3
+mode_options = ["Calibrate Axes (3 clicks)", "Digitize Data Points"]
+default_mode_idx = 1 if cal_done else 0
+mode = st.radio("Interaction Mode", mode_options, index=default_mode_idx, horizontal=True)
+
+if len(st.session_state.cal_pixels) < 3:
+    prompts = [
+        "Step 1/3: Click the **Origin (X0, Y0)** on the graph.",
+        "Step 2/3: Click a known reference point along the **X-axis (X1, Y0)**.",
+        "Step 3/3: Click a known reference point along the **Y-axis (X0, Y1)**.",
+    ]
+    st.warning(prompts[len(st.session_state.cal_pixels)])
+elif cal_model is None:
+    st.error(
+        "Invalid calibration parameters: ensure the 3 calibration points are not collinear and that logarithmic axis values are strictly positive (> 0)."
+    )
+else:
+    st.success(
+        f"Axes calibrated! Click points on the graph to add them to **{st.session_state.active_dataset}**."
+    )
+
+# Draw overlays on a zoomed copy of the image
+canvas_img = raw_img.resize((disp_w, disp_h), Image.Resampling.LANCZOS)
+draw = ImageDraw.Draw(canvas_img)
+
+# 1. Draw calibration points and axis vectors
+cal_colors = ["#ff0000", "#0066ff", "#00aa00"]
+cal_labels = ["Origin", "X-Ref", "Y-Ref"]
+scaled_cal = [(px * scale_factor, py * scale_factor) for px, py in st.session_state.cal_pixels]
+
+if len(scaled_cal) >= 2:
+    draw.line([scaled_cal[0], scaled_cal[1]], fill="#0066ff", width=2)
+if len(scaled_cal) >= 3:
+    draw.line([scaled_cal[0], scaled_cal[2]], fill="#00aa00", width=2)
+
+for idx, (sx, sy) in enumerate(scaled_cal):
+    r = 6
+    draw.ellipse((sx - r, sy - r, sx + r, sy + r), fill=cal_colors[idx], outline="white", width=2)
+    draw.text((sx + 8, sy - 8), cal_labels[idx], fill=cal_colors[idx])
+
+# 2. Draw all dataset points (recomputed from data values so table edits update graph!)
+if cal_model is not None:
+    for ds_name, ds_info in st.session_state.datasets.items():
+        color = ds_info["color"]
+        for pt in ds_info["points"]:
+            px_coords = data_to_pixel(pt["x"], pt["y"], cal_model)
+            if px_coords is not None:
+                sx = px_coords[0] * scale_factor
+                sy = px_coords[1] * scale_factor
+                r = 5
+                draw.ellipse((sx - r, sy - r, sx + r, sy + r), fill=color, outline="white", width=2)
+
+# Layout: Image Canvas on Left, Live Editable Table & CSV Export on Right
+col_canvas, col_data = st.columns([3, 2])
+
+with col_canvas:
+    coords = streamlit_image_coordinates(canvas_img, key="digitizer_canvas")
+
+    if coords is not None:
+        # Convert clicked display coordinates back to original unzoomed image pixel coordinates
+        orig_click = (coords["x"] / scale_factor, coords["y"] / scale_factor)
+        if orig_click != st.session_state.last_click:
+            st.session_state.last_click = orig_click
+            if mode.startswith("Calibrate"):
+                if len(st.session_state.cal_pixels) < 3:
+                    st.session_state.cal_pixels.append(orig_click)
+                    st.rerun()
+                else:
+                    # Replace calibration starting over if user clicks while in Calibrate mode
+                    st.session_state.cal_pixels = [orig_click]
+                    st.rerun()
+            else:
+                if cal_model is not None:
+                    dx, dy = pixel_to_data(orig_click, cal_model)
+                    st.session_state.datasets[st.session_state.active_dataset]["points"].append(
+                        {"x": round(dx, 6), "y": round(dy, 6)}
                     )
+                    st.rerun()
 
-            if any(info["pixels"] for info in self.datasets.values()):
-                ax.legend(loc="upper right")
+with col_data:
+    st.subheader(f"Live Data: {st.session_state.active_dataset}")
+    st.caption("Edit cells below to update the markers on the graph in real time.")
 
-            fig.canvas.draw_idle()
+    active_pts = st.session_state.datasets[st.session_state.active_dataset]["points"]
+    df = pd.DataFrame(active_pts, columns=["x", "y"]) if active_pts else pd.DataFrame(columns=["x", "y"])
 
-        def on_click(event):
-            if event.inaxes == ax and event.xdata is not None and event.ydata is not None:
-                self.record_click(event.xdata, event.ydata)
-                redraw()
+    edited_df = st.data_editor(
+        df,
+        num_rows="dynamic",
+        use_container_width=True,
+        column_config={
+            "x": st.column_config.NumberColumn(x_label, format="%g"),
+            "y": st.column_config.NumberColumn(y_label, format="%g"),
+        },
+        key=f"editor_{st.session_state.active_dataset}",
+    )
 
-        redraw()
-        fig.canvas.mpl_connect("button_press_event", on_click)
-        plt.tight_layout()
-        plt.show()
+    # Sync edits from the data table back into session state & update markers immediately
+    cleaned_pts = []
+    for _, row in edited_df.dropna(subset=["x", "y"]).iterrows():
+        cleaned_pts.append({"x": float(row["x"]), "y": float(row["y"])})
 
+    if cleaned_pts != active_pts:
+        st.session_state.datasets[st.session_state.active_dataset]["points"] = cleaned_pts
+        st.rerun()
 
-# Streamlit test output at the bottom
-st.text("test")
+    st.divider()
+    st.subheader("Export CSV")
+    csv_data = generate_custom_csv(st.session_state.datasets, x_label, y_label)
+    st.download_button(
+        label="Download CSV File",
+        data=csv_data,
+        file_name="digitized_plot.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+
+    with st.expander("Preview Raw CSV Output"):
+        st.code(csv_data, language="csv")

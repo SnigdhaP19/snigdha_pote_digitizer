@@ -11,8 +11,6 @@ dependencies = [
     "streamlit>=1.68.0",
 ]
 
-[project.scripts]
-snigdha-pote-digitizer = "snigdha_pote_digitizer:main"
 
 [tool.uv]
 package = false
